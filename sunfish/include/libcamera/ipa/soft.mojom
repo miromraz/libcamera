@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/*
+ * \todo Document the interface and remove the related EXCLUDE_PATTERNS entry.
+ */
+
+module ipa.soft;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.ControlInfoMap sensorControls;
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap lensControls;
+};
+
+/* Owned snapshots: no native pointers or mutable shared-memory handles. */
+struct SwStats {
+	bool valid;
+	array<uint64> sums;
+	array<uint32> histogram;
+	uint64 sharpness;
+};
+
+struct IspParams {
+	array<float> matrix;
+	array<float> blackLevel;
+	float gamma;
+	float contrastExp;
+	array<float> gains;
+	uint32 lscWidth;
+	uint32 lscHeight;
+	uint32 lscSeq;
+	float lscStrength;
+	array<float> lscGains;
+};
+
+interface IPASoftInterface {
+	init(libcamera.IPASettings settings,
+	     libcamera.IPACameraSensorInfo sensorInfo,
+	     libcamera.ControlInfoMap sensorControls,
+	     libcamera.ControlInfoMap lensControls)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ccmEnabled);
+	start(uint64 session) => (int32 ret);
+	stop();
+	configure(IPAConfigInfo configInfo)
+		=> (int32 ret);
+
+	[async] queueRequest(uint64 session, uint32 frame, libcamera.ControlList sensorControls);
+	[async] computeParams(uint64 session, uint32 frame);
+	[async] processStats(uint64 session, uint32 frame,
+			     uint32 bufferId,
+			     SwStats stats,
+			     libcamera.ControlList sensorControls);
+};
+
+interface IPASoftEventInterface {
+	setSensorControls(uint64 session, uint32 frame, libcamera.ControlList sensorControls, libcamera.ControlList lensControls);
+	setIspParams(uint64 session, uint32 frame, IspParams params);
+	metadataReady(uint64 session, uint32 frame, libcamera.ControlList metadata);
+};

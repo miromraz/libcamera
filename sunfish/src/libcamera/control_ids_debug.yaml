@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+%YAML 1.1
+---
+vendor: debug
+controls:
+  - FocusMeasure:
+      type: float
+      direction: out
+      description: |
+        Contrast-detect focus measure of the frame, from the camss pipeline
+        handler (camss::focusMeasure()). Dimensionless, comparable within a
+        scene only.
+  - LensCode:
+      type: int32_t
+      direction: out
+      description: |
+        Focus actuator code (V4L2_CID_FOCUS_ABSOLUTE) last written at or
+        before the start of the frame, from the camss pipeline handler. Not a
+        distance: without a measured calibration no LensPosition is reported.
+  - IspDigitalGain:
+      type: float
+      direction: out
+      description: |
+        Digital gain the camss IPA applied with the white balance gains of the
+        ISP parameters, on top of the sensor gains, 1.0 when it applies none.
+        Absent on raw streams.
+  - LuxIndex:
+      type: float
+      direction: out
+      description: |
+        Brightness index of the scene that goes with the colour parameters of
+        the frame: higher is darker, one step is 3 %. The camss pipeline
+        selects the lux regions of the IPE tuning by it, as the stock tuning
+        does. Absent without the Google AWB.
+  - GcamLtmGain:
+      type: float
+      size: [65]
+      direction: out
+      description: |
+        gATM LTM gains over the gamma domain luma, at least 1. Present only
+        with the camss HDR+ preview (LIBCAMERA_CAMSS_HDR_PREVIEW=1).
+  - GcamLtmDarkGain:
+      type: float
+      direction: out
+      description: |
+        Dark DRC gain that goes with GcamLtmGain.
+  - GcamFrameTet:
+      type: float
+      direction: out
+      description: |
+        Exposure time in milliseconds times the linear analogue gain of the
+        sensor frame used by the camss Google AE estimator. Excludes ISP
+        digital gain. Present only with the same frame's complete guidance.
+  - GcamShortTet:
+      type: float
+      direction: out
+      description: |
+        Short total exposure target from the camss Google AE estimator, in
+        milliseconds times linear gain, after shot limits and the HDR split.
+        This is a recommended target, independent of the exposure in effect.
+  - GcamLongTet:
+      type: float
+      direction: out
+      description: |
+        Long total exposure target from the camss Google AE estimator, in
+        milliseconds times linear gain, after shot limits and the HDR split.
+  - GcamDrcGain:
+      type: float
+      direction: out
+      description: |
+        Dimensionless dynamic range compression gain from the camss Google
+        AE target calculation. The HDR exposure ratio can be calculated
+        separately by dividing GcamLongTet by GcamShortTet.
+  - GcamCaptureTet:
+      type: float
+      direction: out
+      description: |
+        Current camss Google AE capture loop target, in milliseconds times
+        linear gain. Includes the loop's temporal response and constraints.
+        The sensor preview follows the mid exposure loop, or this one with
+        the camss HDR+ preview.
+  - GcamCaptureTime:
+      type: float
+      direction: out
+      description: |
+        Exposure time in milliseconds the stock camera gives a frame of
+        GcamCaptureTet, the gain makes up the rest. Follows the exposure
+        staircase, the motion in the scene and the mains flicker.
+  - GcamCappedShortTet:
+      type: float
+      direction: out
+      description: |
+        Filtered short target after the camss Google AE underexposure cap,
+        in milliseconds times linear gain. This guides the capture loop,
+        which can differ while converging or due to its own constraints.
+  - GcamPureFraction:
+      type: float
+      direction: out
+      description: |
+        Estimated contribution from the long exposure on a scale of zero
+        to one. Computed on the split, colour-rendered statistics grids
+        without spatial ROI weighting. Absent without rendering inputs.
+  - GcamClampedLongTet:
+      type: float
+      direction: out
+      description: |
+        Long exposure used to render GcamPureFraction, in milliseconds
+        times linear gain. Includes shot limits and precedes HDR ratio
+        redistribution. Reported together with GcamPureFraction.
+  - GcamTargetLong:
+      type: float
+      direction: out
+      description: |
+        Learned long-exposure LDR target before TET conversion and
+        shot limits. Used together with the same-frame rendered grid.
+  - ShotExposure:
+      type: bool
+      direction: in
+      description: |
+        The raw frames beside the viewfinder are kept for photos: the sensor
+        takes the exposure of a photo (GcamCaptureTet) when it is the shorter
+        one, and the digital gain gives the viewfinder its brightness back.
+        Read at the start of the camera only.
+  - LiveTone:
+      type: bool
+      direction: in
+      description: |
+        The viewfinder gets the tone mapping of a photo behind the camera. The
+        sensor runs at the exposure of a photo (GcamCaptureTet), the digital
+        gain brings the frame to GcamShortTet, as a photo is before its tone
+        mapping, and the global tone mapping is neutral.
+  - AfSceneChanges:
+      type: int32_t
+      direction: out
+      description: |
+        Frames of this session in which the stock focus core saw a change of the
+        scene since its last scan: picture, motion, phase or window. The stock
+        camera reports it per frame as CONTROL_AF_SCENE_CHANGE; counted here, a
+        reader that looks now and then misses none.
+  - GcamSceneBrightness:
+      type: float
+      direction: out
+      description: |
+        Log scene brightness of the Gcam AE: the mean over the statistics
+        cells of the natural logarithm of light per millisecond times gain.
+        The stock camera reads it to decide on the flash.
+  - Torch:
+      type: bool
+      direction: in
+      description: |
+        The torch or the flash lights the scene. The camera does not drive it.
+        Its light gets a lens shading of its own, as in the stock tuning. Stays
+        until it is set again or the camera stops.
+  - ZoomRatio:
+      type: float
+      direction: in
+      description: |
+        How much the application enlarges the picture, 1 for not at all. The
+        camera does not do it. The stock exposure meters the part that shows.
+        Stays until it is set again or the camera stops.
+  - LensShadingMap:
+      type: float
+      size: [884]
+      direction: out
+      description: |
+        Lens shading gains of the frame: planes R, Gr, Gb and B of 13 rows by
+        17 columns. The camss pipeline estimates them for every frame. A raw
+        frame comes without them applied.
+  - LensShadingGrid:
+      type: int32_t
+      size: [4]
+      direction: out
+      description: |
+        Where the nodes of LensShadingMap are, in pixels of the sensor frame:
+        x and y of the first one, which lies outside, and the distance to the
+        next column and row.

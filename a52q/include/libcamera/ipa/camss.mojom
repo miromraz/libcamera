@@ -1,0 +1,135 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+module ipa.camss;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap sensorControls;
+	/* The focus lens controls, empty without a lens */
+	libcamera.ControlInfoMap lensControls;
+	/* The statistics are the stock 3A profile (titan170_3a=1). */
+	bool stock3a;
+	/*
+	 * AF is the stock daemon's, from the BF statistics and the parameters'
+	 * BF block of the kernel, with a PD stream if pdStride is not 0.
+	 */
+	bool stockAf;
+	uint32 pdStride;
+	/*
+	 * The tuning tree of the IPE, empty without the IPE: the IPE then has
+	 * the colour correction and the final curve, and the IFE is set as
+	 * stock sets it for the IPE.
+	 */
+	array<uint8> ifeTuning;
+	/*
+	 * Stock's IFE settings of that tree without the IPE: the IFE does the
+	 * colour correction and the final curve itself.
+	 */
+	bool ifeOnly;
+	/* The sensor mode stock runs, which its daemon and lens shading are for */
+	libcamera.Size stockSize;
+	/* The camera in the names of the daemon's sockets, empty for the main one */
+	string camera;
+	/* The stream is a video recording (stock's use case), not a viewfinder. */
+	bool video;
+};
+
+interface IPACamssInterface {
+	init(libcamera.IPASettings settings, IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+	configure(IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+
+	/*
+	 * Apply the start controls, return the sensor controls to write before
+	 * streaming and fill the startup parameters buffer, with gamma and
+	 * the black processing. A paramsBufferId of 0 starts a raw capture,
+	 * without parameters: the metadata then holds the white balance and
+	 * the sensor black levels only. The window is that of fillParams().
+	 */
+	start(libcamera.ControlList controls, uint32 paramsBufferId,
+	      libcamera.Rectangle window)
+		=> (libcamera.ControlList sensorControls, uint32 paramsBytesused,
+		    libcamera.ControlList paramsMetadata);
+	stop();
+
+	mapBuffers(array<libcamera.IPABuffer> buffers, bool readOnly);
+	unmapBuffers(array<uint32> ids);
+
+	[async] queueRequest(libcamera.ControlList controls);
+	/* Only update colour state, without resubmitting AE or AF controls. */
+	[async] queueWhiteBalance(libcamera.ControlList controls);
+
+	/*
+	 * Write the white balance, colour correction and BPC, with the noise
+	 * filter and lens shading when they changed, for a live update.
+	 * paramsFilled() reports a zero bytesused when nothing changed since
+	 * the last buffer, which then must not be queued. The metadata
+	 * describes the frames the parameters apply to, \a frame being the
+	 * first possible. The window is the part of the sensor image the
+	 * frames shall show, null for all of it.
+	 */
+	[async] fillParams(uint32 bufferId, uint32 frame,
+			   libcamera.Rectangle window);
+
+	/* pdBufferId is the PD frame of the same exposure, or 0 */
+	[async] processStats(uint32 frame, uint32 bufferId, uint32 bytesused,
+			     libcamera.ControlList sensorControls,
+			     uint32 pdBufferId);
+
+	/*
+	 * The focus measure of a frame, with the lens code last written at or
+	 * before its start and the frames since that write.
+	 */
+	[async] processFocus(uint32 frame, double measure, int32 lensCode,
+			     uint32 lensAge);
+
+	/*
+	 * Stock's face detection result (OEMFDResults, 496 bytes) for its
+	 * exposure, white balance and focus, in force until the next one.
+	 */
+	[async] setFaces(array<uint8> result);
+
+	/*
+	 * The lens shading of a still at a lux index: 4 x 221 Q10 gains (R,
+	 * Gr, Gb, B) of stock's tintless algorithm from the last statistics of
+	 * the viewfinder, empty without them. For a raw capture, which has no
+	 * statistics of its own.
+	 */
+	stillShading(double lux) => (array<uint16> gains);
+
+	/*
+	 * What stock would take a photo with now: a StockPhoto for each of up
+	 * to four EVs in tenths, -128 for a photo without one. Nothing without
+	 * the stock daemon or with a manual exposure. Only before stop(), as
+	 * the daemon's AEC goes on without the statistics of a frame.
+	 */
+	stillExposures(array<int32> evs) => (array<uint8> photos);
+};
+
+interface IPACamssEventInterface {
+	/*
+	 * Sensor controls for frame \a applyFrame, not to take effect earlier,
+	 * or for the next possible frame if 0. A later call without a frame
+	 * replaces the ones still waiting for theirs.
+	 */
+	setSensorControls(libcamera.ControlList sensorControls, uint32 applyFrame);
+	statsProcessed(uint32 bufferId);
+	paramsFilled(uint32 bufferId, uint32 bytesused,
+		     libcamera.ControlList metadata);
+	/*
+	 * The autofocus state, the lens code to write, or -1 for none, and its
+	 * LensPosition in dioptres (stock AF only, else negative)
+	 */
+	focusUpdated(int32 afState, int32 lensCode, float lensPosition);
+	/* Whether processFocus() is wanted for the next frames; it is at start */
+	measureFocus(bool wanted);
+	/*
+	 * AE and AWB progress: whether they have settled on the values in
+	 * effect, and the stock daemon's latest decision, a Stock3aDecision,
+	 * empty from the built-in algorithms.
+	 */
+	aeState(bool converged, array<uint8> decision);
+};

@@ -1,0 +1,34 @@
+diff --git a/sunfish/src/libcamera/pipeline/camss/camss.cpp b/sunfish/src/libcamera/pipeline/camss/camss.cpp
+--- a/sunfish/src/libcamera/pipeline/camss/camss.cpp
++++ b/sunfish/src/libcamera/pipeline/camss/camss.cpp
+@@ -133,6 +133,12 @@ constexpr unsigned int kInternalBufferCount = 5;
+ /* At 240 fps, for 66 ms and 50 ms. */
+ constexpr unsigned int kFastInternalBufferCount = 16;
+ constexpr unsigned int kFastBufferCount = 12;
++/*
++ * A 4K recording takes most of the GPU's time, and a photo during it holds the
++ * encoder's side up for some frames. They wait in these buffers, 13.7 MB each.
++ */
++constexpr Size k4kVideoSize{ 4032, 2272 };
++constexpr unsigned int k4kVideoBufferCount = 12;
+ /*
+  * In us. The IPE takes 13.6 ms for a 2016x1136 frame at the clock the driver
+  * picks (72 fps), so a stream that may run faster than this goes without it.
+@@ -167,7 +173,7 @@ constexpr uint64_t kRawSideToleranceNs = 8000000;
+  * set for it is the one the driver copies at its start; camss::kIpeQueueDepth
+  * bounds the frames held for it.
+  */
+-constexpr unsigned int kIpeOutputSlots = 8;
++constexpr unsigned int kIpeOutputSlots = k4kVideoBufferCount;
+ /*
+  * Reserve one buffer for a focus measure outside the IPE queue and
+  * one for the PIX node, even when the queue is full.
+@@ -776,6 +782,8 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 	}
+ 	if (mode_.fast)
+ 		cfg.bufferCount = std::max(cfg.bufferCount, kFastBufferCount);
++	else if (cfg.size == k4kVideoSize)
++		cfg.bufferCount = std::max(cfg.bufferCount, k4kVideoBufferCount);
+ 
+ 	cfg.stride = camss::pixStride(cfg.size.width, padded);
+ 	cfg.frameSize = cfg.stride * cfg.size.height * 3 / 2;

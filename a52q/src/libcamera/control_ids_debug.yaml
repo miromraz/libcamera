@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+#
+%YAML 1.1
+---
+vendor: debug
+controls:
+  - FocusMeasure:
+      type: float
+      direction: out
+      description: |
+        Contrast-detect focus measure of the frame, from the camss pipeline
+        handler (camss::focusMeasure()). Dimensionless, comparable within a
+        scene only.
+  - LensCode:
+      type: int32_t
+      direction: out
+      description: |
+        Focus actuator code (V4L2_CID_FOCUS_ABSOLUTE) last written at or
+        before the start of the frame, from the camss pipeline handler. Not a
+        distance: without a measured calibration no LensPosition is reported.

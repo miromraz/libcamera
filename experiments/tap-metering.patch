@@ -1,0 +1,887 @@
+diff --git a/sunfish/src/gstreamer/gstlibcamera-raw-ring.h b/sunfish/src/gstreamer/gstlibcamera-raw-ring.h
+--- a/sunfish/src/gstreamer/gstlibcamera-raw-ring.h
++++ b/sunfish/src/gstreamer/gstlibcamera-raw-ring.h
+@@ -111,6 +111,7 @@ public:
+ 		frames_.clear();
+ 		free_.clear();
+ 		measured_.clear();
++		selection_ = 0;
+ 	}
+ 
+ 	/* The buffer for the next request, or nullptr while receivers hold all */
+@@ -133,13 +134,33 @@ public:
+ 	 * the exposure was not fully measured on gets what it lacks from the
+ 	 * latest one that was: a short take may have no other.
+ 	 */
+-	void put(FrameBuffer *buffer, const ControlList *metadata)
++	void put(FrameBuffer *buffer, const ControlList *metadata, uint64_t selection = 0)
+ 	{
+ 		const FrameMetadata &frame = buffer->metadata();
+ 		if (!metadata || frame.status != FrameMetadata::FrameSuccess) {
+ 			free_.push_back(buffer);
+ 			return;
+ 		}
++		/*
++		 * Never use a pre-tap frame or its cached exposure for the next
++		 * selection. Frames already lent to a caller stay with that caller.
++		 * While waiting for the first settled measurement the app
++		 * can capture afresh. A manual lock can omit AeState.
++		 */
++		if (selection_ != selection) {
++			selection_ = selection;
++			for (const Frame &old : frames_)
++				free_.push_back(old.buffer);
++			frames_.clear();
++			measured_.clear();
++		}
++		if (selection && measured_.empty() &&
++		    (!metadata->contains(controls::debug::GcamClampedLongTet.id()) ||
++		     metadata->get(controls::AeState) == controls::AeStateSearching)) {
++			free_.push_back(buffer);
++			return;
++		}
++
+ 		frames_.push_back({ buffer, frame.sequence, frame.timestamp,
+ 				    frame.planes().empty() ? 0 : frame.planes()[0].bytesused,
+ 				    *metadata });
+@@ -160,8 +181,10 @@ public:
+ 	 * a negative error; frames sent before it are lent as well. The frames from
+ 	 * before the sent ones are dropped: they are too old for the next take.
+ 	 */
+-	int take(int socket, unsigned int count)
++	int take(int socket, unsigned int count, uint64_t selection = 0)
+ 	{
++		if (selection != selection_)
++			return 0;
+ 		count = std::min<size_t>(count, frames_.size());
+ 		if (!count)
+ 			return 0;
+@@ -271,6 +294,7 @@ private:
+ 		return 0;
+ 	}
+ 
++	uint64_t selection_ = 0;
+ 	RawRingHeader format_ = {};
+ 	std::deque<FrameBuffer *> free_;
+ 	std::deque<Frame> frames_;
+diff --git a/sunfish/src/gstreamer/gstlibcamerasrc.cpp b/sunfish/src/gstreamer/gstlibcamerasrc.cpp
+--- a/sunfish/src/gstreamer/gstlibcamerasrc.cpp
++++ b/sunfish/src/gstreamer/gstlibcamerasrc.cpp
+@@ -57,6 +57,7 @@ struct RequestWrap {
+ 
+ 	std::unique_ptr<Request> request_;
+ 	bool liveTone_ = false; /* of the property, when it was queued */
++	uint64_t selection_ = 0;
+ 
+ 	GstClockTime latency_;
+ 	GstClockTime pts_;
+@@ -192,6 +193,9 @@ struct GstLibcameraSrcState {
+ 	guint group_id_;
+ 	/* Shared with the property handlers, protected by GST_OBJECT_LOCK(src_). */
+ 	GstCameraControls controls_;
++	/* takeRaw holds lock_, not the property lock. Never nest them in reverse. */
++	std::atomic<uint64_t> selection_{ 0 };
++	Rectangle tap_;
+ 
+ 	int queueRequest();
+ 	void requestCompleted(Request *request);
+@@ -230,6 +234,7 @@ enum {
+ 	PROP_LIVE_TONE,
+ 	PROP_TORCH,
+ 	PROP_ZOOM_RATIO,
++	PROP_TAP_METERING,
+ 	PROP_LAST
+ };
+ 
+@@ -304,6 +309,14 @@ int GstLibcameraSrcState::queueRequest()
+ 		GLibLocker locker(GST_OBJECT(src_));
+ 		controls_.applyControls(wrap->request_->controls());
+ 		wrap->liveTone_ = src_->live_tone;
++		/*
++		 * The capabilities at acquire can be those of a previous video
++		 * mode. Check the configured stream, as for zoom. Send again on
++		 * every request so a failed queue cannot lose a tap or its clear.
++		 */
++		wrap->selection_ = selection_;
++		if (wrap->selection_ && cam_->controls().count(&controls::debug::TapMetering))
++			wrap->request_->controls().set(controls::debug::TapMetering, tap_);
+ 		if (cam_->controls().count(&controls::debug::LiveTone))
+ 			wrap->request_->controls().set(controls::debug::LiveTone,
+ 						       wrap->liveTone_);
+@@ -361,7 +374,8 @@ GstLibcameraSrcState::requestCompleted(Request *request)
+ 		FrameBuffer *raw = rawStream_ ? request->findBuffer(rawStream_) : nullptr;
+ 		if (raw)
+ 			ring_.put(raw, request->status() == Request::RequestComplete
+-					       ? &request->metadata() : nullptr);
++					       ? &request->metadata() : nullptr,
++				  wrap->selection_);
+ 	}
+ 
+ 	g_return_if_fail(wrap->request_.get() == request);
+@@ -650,7 +664,7 @@ void GstLibcameraSrcState::clearRing()
+ int GstLibcameraSrcState::takeRaw(int socket, unsigned int count)
+ {
+ 	GLibLocker locker(&lock_);
+-	return ring_.take(socket, count);
++	return ring_.take(socket, count, selection_);
+ }
+ 
+ ControlList GstLibcameraSrcState::initialControls()
+@@ -1273,8 +1287,18 @@ gst_libcamera_src_set_property(GObject *object, guint prop_id,
+ 		self->torch = g_value_get_boolean(value);
+ 		break;
+ 	case PROP_ZOOM_RATIO:
++		if (!state->tap_.isNull() && self->zoom_ratio != g_value_get_float(value))
++			++state->selection_;
+ 		self->zoom_ratio = g_value_get_float(value);
+ 		break;
++	case PROP_TAP_METERING:
++		if (gst_value_array_get_size(value) != 4) {
++			GST_WARNING_OBJECT(self, "Expected x, y, width, height");
++			break;
++		}
++		state->tap_ = gst_libcamera_gvalue_get_rectangle(value);
++		++state->selection_;
++		break;
+ 	default:
+ 		if (!state->controls_.setProperty(prop_id - PROP_LAST, value, pspec))
+ 			G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+@@ -1306,6 +1330,9 @@ gst_libcamera_src_get_property(GObject *object, guint prop_id, GValue *value,
+ 	case PROP_TORCH:
+ 		g_value_set_boolean(value, self->torch);
+ 		break;
++	case PROP_TAP_METERING:
++		gst_libcamera_gvalue_set_rectangle(value, state->tap_);
++		break;
+ 	case PROP_ZOOM_RATIO:
+ 		g_value_set_float(value, self->zoom_ratio);
+ 		break;
+@@ -1579,6 +1606,15 @@ gst_libcamera_src_class_init(GstLibcameraSrcClass *klass)
+ 						G_PARAM_STATIC_STRINGS));
+ 	g_object_class_install_property(object_class, PROP_ZOOM_RATIO, spec);
+ 
++	spec = gst_param_spec_array("tap-metering", "Tap metering",
++				    "Photo exposure area in active-array pixels, x, y, width, height. "
++				    "Four zeroes restore automatic metering.",
++				    g_param_spec_int("coordinate", "Coordinate", "Pixels", 0, G_MAXINT, 0,
++						     (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)),
++				    (GParamFlags)(GST_PARAM_MUTABLE_PLAYING | G_PARAM_READWRITE |
++						  G_PARAM_STATIC_STRINGS));
++	g_object_class_install_property(object_class, PROP_TAP_METERING, spec);
++
+ 	/**
+ 	 * GstLibcameraSrc::take-raw:
+ 	 * \@socket: a SOCK_SEQPACKET socket, which the element duplicates
+diff --git a/sunfish/src/ipa/camss/camss.cpp b/sunfish/src/ipa/camss/camss.cpp
+--- a/sunfish/src/ipa/camss/camss.cpp
++++ b/sunfish/src/ipa/camss/camss.cpp
+@@ -400,6 +400,9 @@ private:
+ 	std::array<int, 4> histogramArea_{};
+ 	std::vector<Rectangle> faces_;
+ 	Rectangle faceCrop_;
++	Rectangle tapMetering_;
++	std::array<float, 4> tapCrop_{};
++	void resetEvBaseline();
+ 	/* faces_ as (x, y, width, height) */
+ 	std::vector<std::array<float, 4>> faceRects(const std::optional<Rectangle> &seen = {}) const;
+ 	/*
+@@ -937,6 +940,9 @@ int IPACamss::configure(const IPAConfigInfo &configInfo,
+ 	if (googleAe_) {
+ 		ctrls[&controls::ExposureValue] = ControlInfo(-2.f, 2.f, 0.f);
+ 		ctrls[&controls::debug::LiveTone] = ControlInfo(false, true, false);
++		if (!video_)
++			ctrls[&controls::debug::TapMetering] =
++				ControlInfo(Rectangle{}, Rectangle(info.activeAreaSize));
+ 	}
+ 	if (liveHistogram_)
+ 		ctrls[&controls::debug::ZoomRatio] = ControlInfo(1.0f, 100.0f, 1.0f);
+@@ -990,6 +996,7 @@ void IPACamss::start(const ControlList &controls, const uint32_t paramsBufferId,
+ {
+ 	started_ = true;
+ 	faces_.clear();
++	tapMetering_ = {};
+ 	if (const char *directory = utils::secure_getenv("LIBCAMERA_CAMSS_TRACE"))
+ 		trace_.open(directory, sensorModel_);
+ 	/* A start list without AE or AWB controls is auto, not the last session's mode. */
+@@ -1304,8 +1311,28 @@ void IPACamss::setLiveTone(const ControlList &controls)
+ 	}
+ }
+ 
++/* EV holds the last automatic baseline. Meter the new area before locking. */
++void IPACamss::resetEvBaseline()
++{
++	baselineFrames_ = 0;
++	evApplied_ = 0;
++	aeConverged_ = false;
++	aeError_ = INFINITY;
++}
++
+ void IPACamss::handleControls(const ControlList &controls)
+ {
++	if (!video_ && controls.contains(controls::debug::TAP_METERING)) {
++		const ControlValue &value = controls.get(controls::debug::TAP_METERING);
++		Rectangle tap;
++		if (value.type() == ControlTypeRectangle && !value.isArray())
++			tap = value.get<Rectangle>();
++		if (tap != tapMetering_) {
++			tapMetering_ = tap;
++			resetEvBaseline();
++		}
++	}
++
+ 	const auto ev = controls.get(controls::ExposureValue);
+ 	if (ev && std::isfinite(*ev))
+ 		evRequested_ = std::clamp(*ev, -2.f, 2.f);
+@@ -2174,6 +2201,11 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
+ 			rois = google::faceRois(faceRects(visible), crop);
+ 			googleAe_->setFaces(rois);
+ 		}
++		/* A retained tap sees the zoom once the statistics do. */
++		if (!tapMetering_.isNull() && crop != tapCrop_) {
++			tapCrop_ = crop;
++			resetEvBaseline();
++		}
+ 		/*
+ 		 * Nonzero GABC compensation locks each loop to its last
+ 		 * unadjusted baseline. Meter the scene before engaging it,
+@@ -2204,22 +2236,21 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
+ 			aux.afState = !af_->enabled() || af_->mode() == controls::AfModeManual ? 4
+ 				    : af_->state() == controls::AfStateScanning &&
+ 				      af_->mode() != controls::AfModeContinuous ? 3 : af_->state();
+-			/*
+-			 * Stock weights the motion to the metering area of a tap. Here
+-			 * that is the focus window, which with faces may be one of them.
+-			 */
++			/* A face, a lens search or an AF-only client is not a tap. */
++			aux.tap = google::tapArea(tapMetering_.x, tapMetering_.y,
++						  tapMetering_.width, tapMetering_.height, crop);
+ 			const Rectangle window = af_->region().window();
+-			if (!window.isNull() && rois.empty()) {
++			if (tapMetering_.isNull() && !window.isNull() && rois.empty()) {
+ 				const float x = (window.x - crop[0]) / crop[2], y = (window.y - crop[1]) / crop[3];
+-				aux.tap = { x, x + window.width / crop[2], y, y + window.height / crop[3] };
++				aux.focus = { x, x + window.width / crop[2], y, y + window.height / crop[3] };
+ 				if (!cut.empty())
+-					for (float &edge : aux.tap)
++					for (float &edge : aux.focus)
+ 						edge = std::clamp(edge, 0.0f, 1.0f);
+ 			}
+ 		}
+ 		googleAe_->setAuxInputs(aux);
+ 		google::AeResult result = googleAe_->process(aeStats);
+-		if (result.roiWeight > 0)
++		if (result.roiWeight > 0 && !aux.hasTap())
+ 			for (const google::AeRoi &roi : rois)
+ 				metered.emplace_back(std::lround(crop[0] + roi.x * crop[2]),
+ 						     std::lround(crop[1] + roi.y * crop[3]),
+@@ -2297,7 +2328,8 @@ void IPACamss::processStats(const uint32_t frame, const uint32_t bufferId,
+ 			<< " bv " << result.bv << " -> " << exposureTime_ << " x" << gain_
+ 			<< " digital " << digitalGain_ << " tes " << result.tes[0] << " "
+ 			<< result.tes[1] << " drc " << result.drcGain
+-			<< " ev " << evApplied_ << " face " << result.roiLuma << " w " << result.roiWeight
++			<< " ev " << evApplied_ << (aux.hasTap() ? " tap " : " face ")
++			<< result.roiLuma << " w " << result.roiWeight
+ 			<< " gcam short " << result.gcam.shortTet << " long " << result.gcam.longTet
+ 			<< " drc " << result.gcam.drcGain
+ 			<< " motion " << result.motion << " shot " << result.captureTime * 1000
+diff --git a/sunfish/src/ipa/camss/google_ae.cpp b/sunfish/src/ipa/camss/google_ae.cpp
+--- a/sunfish/src/ipa/camss/google_ae.cpp
++++ b/sunfish/src/ipa/camss/google_ae.cpp
+@@ -572,11 +572,12 @@ void GoogleAe::reset(double warmTes)
+ 	gcamTargetLuma_ = luma;
+ 	tesLock_ = unlocked_ = false;
+ 	atLimit_ = false;
++	aux_ = {};
+ 	motion_.reset();
+ 	motionRatio_.fill(1);
+ 	weights_.clear();
+ 	lumaMap_.clear();
+-	face_ = false;
++	roi_ = Roi::None;
+ 	roiLuma_ = roiSize_ = roiWeight_ = 0;
+ 	const double tes = warmTes > 0 ? warmTes : f32(kSa);
+ 	for (Loop &l : loops_) {
+@@ -738,32 +739,37 @@ void GoogleAe::spatial(const AeStats &stats)
+ }
+ 
+ /*
+- * SpatialRoiAnalysis with face ROIs (there is no touch input) and
+- * CalculateFinalLuma: the ROI luma is the mean of the faces' lumas weighted
+- * by their weight sums; a face is metered once it is the only ROI kind and
+- * some face has weight.
++ * SpatialRoiAnalysis::GetRoiInfo selects the tap before testing for a
++ * usable luma. Even a tap too small to cover a cell takes precedence
++ * over faces. CalculateFinalLuma averages only ROIs of the selected kind.
+  */
+ void GoogleAe::spatialRoi(const AeStats &stats)
+ {
+-	face_ = false;
++	roi_ = Roi::None;
+ 	roiLuma_ = roiSize_ = 0;
+-	if (faces_.empty())
++	if (frame_ <= 5)
+ 		return;
+ 
+ 	float size = 0, sum = 0, total = 0;
+-	for (const AeRoi &roi : faces_) {
++	auto add = [&](const AeRoi &roi) {
+ 		size = std::max(size, roi.width);
+-		/* CalculateRoiLuma: frames after the fifth, within the crop */
+-		if (!roi.inside || frame_ <= 5)
+-			continue;
++		if (!roi.inside)
++			return;
+ 		const auto [luma, weight] = roiLuma(lumaMap_, stats.cols, stats.rows, roi, f32(0xfc));
+ 		total += weight;
+ 		sum += weight * luma;
++	};
++	if (aux_.hasTap()) {
++		const auto &[left, right, top, bottom] = aux_.tap;
++		add({ left, top, right - left, bottom - top, true });
++	} else {
++		for (const AeRoi &roi : faces_)
++			add(roi);
+ 	}
+ 	roiSize_ = size;
+ 	if (std::abs(total) <= kEps)
+ 		return;
+-	face_ = true;
++	roi_ = aux_.hasTap() ? Roi::Touch : Roi::Face;
+ 	roiLuma_ = sum / total;
+ }
+ 
+@@ -850,6 +856,13 @@ void GoogleAe::histogram(const AeStats &stats)
+ 	}
+ }
+ 
++/* RoiEventSpeedControl scales every warm frame of the current ROI kind. */
++double GoogleAe::roiSpeed() const
++{
++	const size_t offset = kSa + (roi_ == Roi::Touch ? 0x58 : 0x60);
++	return roi_ != Roi::None && u8(offset) ? f32(offset + 4) : 1;
++}
++
+ /* CalculateTemporalFilterSpeed */
+ double GoogleAe::filterSpeed(double x, double y) const
+ {
+@@ -862,29 +875,26 @@ double GoogleAe::filterSpeed(double x, double y) const
+ 		speed = fast;
+ 	else if (ratio >= minDelta)
+ 		speed = slow + (fast - slow) * ((ratio - minDelta) / (maxDelta - minDelta));
+-	/* The face ROI speed scale of PhotoSensitivityAdjust */
+-	if (face_ && u8(kSa + 0x60))
+-		speed *= f32(kSa + 0x64);
+-	return speed;
++	return speed * roiSpeed();
+ }
+ 
+ /* SceneAnalysis (spec 3.3): lumas and the low, mid and high targets */
+ void GoogleAe::scene()
+ {
+ 	const uint8_t *view = &table_[0x100];
+-	/* GetBvRatio: a metered face selects the face ROI BV tables */
+-	const size_t bvTable = face_ ? 0x88 : 0x10;
++	/* GetBvRatio selects a separate target table for touch. */
++	const size_t bvTable = roi_ == Roi::Touch ? 0x100 : roi_ == Roi::Face ? 0x88 : 0x10;
+ 	const auto r = bvRatio(view + bvTable, 12, bv_);
+ 
+ 	/*
+-	 * CombineMeasuredLumas: the mid luma moves from the weighted frame luma
+-	 * towards the face luma by the face weight. That weight comes from the
+-	 * size of the widest face (FaceSizeWeightAdjust, in place of the BV
+-	 * table's ROI weight), times RoiWeightAdjust by the face to frame luma
+-	 * ratio, within [0, 1].
++	 * CombineMeasuredLumas (libg3a_gabc 0x1375b0): with the Gcam loop
++	 * enabled the tap weight is fixed in code, overriding BV field +8.
++	 * Only faces get FaceSizeWeightAdjust and RoiWeightAdjust.
+ 	 */
+ 	roiWeight_ = 0;
+-	if (face_) {
++	if (roi_ == Roi::Touch) {
++		roiWeight_ = 0.52f;
++	} else if (roi_ == Roi::Face) {
+ 		const double maxSize = f32(0x560), minSize = f32(0x564);
+ 		double w = 0;
+ 		if (minSize < maxSize) {
+@@ -931,14 +941,14 @@ void GoogleAe::scene()
+ 	const double a = bands_[3], b = bands_[2], c = bands_[1];
+ 	const double median = std::max(std::min(a, b), std::min(std::max(a, b), c));
+ 	const double lo = lerpField(view + 0x178, 8, 4, r) * base;
+-	const double hi = lerpField(view + (face_ ? 0x218 : 0x1c8), 8, 4, r) * base;
++	const double hi = lerpField(view + (roi_ == Roi::Face ? 0x218 : 0x1c8), 8, 4, r) * base;
+ 	midTarget_ = std::min(hi, std::max(lo, median));
+ 	lowTarget_ = highTarget_ = midTarget_;
+ 
+ 	auto speed = [&](double x, double y) { return filterSpeed(x, y); };
+ 
+ 	/* CalculateLowTarget */
+-	const double drcCap = lerpField(view + (face_ ? 0x2b8 : 0x268), 8, 4, r);
++	const double drcCap = lerpField(view + (roi_ == Roi::Face ? 0x2b8 : 0x268), 8, 4, r);
+ 	double s = speed(drcCap, drcCap_);
+ 	if (median >= 1e-4) {
+ 		drcCap_ = s * drcCap + drcCap_ * (1 - s);
+@@ -1040,9 +1050,8 @@ void GoogleAe::adjust(unsigned int type, double target, double luma, bool ready)
+ 		l.warm = conv;
+ 	if (!conv && u8(kSa + 0x2c))
+ 		x = std::pow(x, speedControl(target, luma));
+-	/* RoiEventSpeedControl, once warm: the face ROI speed scale */
+-	if (l.warm && face_ && u8(kSa + 0x60))
+-		speed *= f32(kSa + 0x64);
++	if (l.warm)
++		speed *= roiSpeed();
+ 
+ 	/*
+ 	 * OscillationPrevent (on in the three front ae.gabc tables), once the
+@@ -1359,7 +1368,7 @@ GcamScene GoogleAe::describe(const std::vector<double> &green, double frameTet,
+  * regression for the short and long exposure, the inverse of the LDR model,
+  * the shot limits and FinalizeAe.
+  */
+-GcamAeResult GoogleAe::gcam(const AeStats &stats)
++GcamAeResult GoogleAe::gcam(const AeStats &stats, const std::vector<GcamMotion::Face> &faces)
+ {
+ 	GcamAeResult result;
+ 	const unsigned int n = stats.cols * stats.rows;
+@@ -1445,7 +1454,10 @@ GcamAeResult GoogleAe::gcam(const AeStats &stats)
+ 							 static_cast<float>(stats.gain),
+ 						 colour.wb);
+ 	PhotoMeter::Result metered;
+-	if (photo_ && split && photoMeter_.measure(grid, static_cast<float>(std::max(clipped, full)) / n, colour.wb, colour.ccm, seenFaces(stats), &metered)) {
++	const auto *tap = aux_.hasTap() ? &aux_.tap : nullptr;
++	if (photo_ && split &&
++	    photoMeter_.measure(grid, static_cast<float>(std::max(clipped, full)) / n,
++				colour.wb, colour.ccm, faces, &metered, tap)) {
+ 		result.targetShort = metered.target[0];
+ 		result.targetLong = metered.target[1];
+ 		result.similarity = metered.similarity;
+@@ -1463,17 +1475,25 @@ GcamAeResult GoogleAe::gcam(const AeStats &stats)
+ 	/*
+ 	 * Shot limits, then FinalizeAe. The viewfinder TET is the mid TES.
+ 	 * ProcessQcStats uses a decreasing brightness response on both
+-	 * rendered grids. The default photo weights apply without face
+-	 * or touch ROIs, only at the verified statistics dimensions.
++	 * rendered grids. FinalizeAe weights the fraction with the short
++	 * map, even though it renders at the clamped long exposure.
+ 	 */
++	std::vector<float> tapped;
++	const float *roi = nullptr;
++	if (split && stats.cols == 64 && stats.rows == 48 && !defaultRoi_.empty()) {
++		if (tap) {
++			tapped = PhotoMeter::shortWeights(defaultRoi_, faces, *tap);
++			roi = tapped.data();
++		} else if (faces_.empty()) {
++			roi = defaultRoi_.data();
++		}
++	}
+ 	const double viewfinder = loops_[0].out[0];
+ 	const ShotLimits shot = shotLimits(limits, ux_, stats.exposureTime * 1000, stats.gain,
+ 					   viewfinder, kMaxUnderexposure);
+ 	auto fraction = [&](double tet) {
+ 		if (split) {
+ 			render::ExposureFractions fractions;
+-			const float *roi = stats.cols == 64 && stats.rows == 48 &&
+-					   faces_.empty() && !defaultRoi_.empty() ? defaultRoi_.data() : nullptr;
+ 			if (render::measureExposure(fractions, grid, tet, colour.wb, colour.ccm,
+ 						     limits.highlightSaturation, limits.shadowSaturation,
+ 						     renderTables_, roi)) {
+@@ -1526,7 +1546,7 @@ void GoogleAe::underExposureWithCaps()
+ 	 * at the last gcam TES and with the gain that follows it (gcam_gain, key
+ 	 * 0x11 +0x40). Half the old cap plus half the new, 1 without AF luma.
+ 	 */
+-	const double lowest = f32(face_ ? 0x4d8 : 0x4d4);
++	const double lowest = f32(roi_ == Roi::Face ? 0x4d8 : 0x4d4);
+ 	const double luma = aux_.afLuma *
+ 			    (aux_.afTes > 0 ? loops_[2].out[0] / aux_.afTes : 1.0);
+ 	double up = 0.5;
+@@ -1621,10 +1641,12 @@ AeResult GoogleAe::process(const AeStats &stats)
+ 	const double before = midLuma_;
+ 	scene();
+ 	exposureLockDecision(before);
+-	result.gcam = gcam(stats);
++	auto faces = seenFaces(stats);
++	result.gcam = gcam(stats, faces);
+ 	/* GcamAeAdapter::PopulateRoiInformation: faces within the picture, and the metering area */
+-	const GcamMotion::Rect tap{ aux_.tap[0], aux_.tap[1], aux_.tap[2], aux_.tap[3] };
+-	motion_.setRegions(seenFaces(stats), &tap);
++	const auto &area = aux_.hasTap() ? aux_.tap : aux_.focus;
++	const GcamMotion::Rect tap{ area[0], area[1], area[2], area[3] };
++	motion_.setRegions(std::move(faces), &tap);
+ 	motion_.update(stats.regions, stats.cols, stats.rows, stats.black, gcamWhite(stats),
+ 		       statsTes, stats.timestamp);
+ 
+@@ -1703,7 +1725,7 @@ AeResult GoogleAe::process(const AeStats &stats)
+ 	result.luma = midLuma_;
+ 	result.target = midTarget_;
+ 	result.averageLuma = weightedLuma_;
+-	result.roiLuma = face_ ? roiLuma_ : 0;
++	result.roiLuma = roiLuma_;
+ 	result.roiWeight = roiWeight_;
+ 	for (unsigned int i = 0; i < 4; i++)
+ 		result.tes[i] = loops_[i].out[0];
+diff --git a/sunfish/src/ipa/camss/google_ae.h b/sunfish/src/ipa/camss/google_ae.h
+--- a/sunfish/src/ipa/camss/google_ae.h
++++ b/sunfish/src/ipa/camss/google_ae.h
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <functional>
+ #include <stdint.h>
+@@ -232,6 +233,29 @@ std::vector<AeRoi> faceRois(const std::vector<std::array<float, 4>> &rects,
+ std::pair<float, float> roiLuma(const std::vector<float> &map, unsigned int cols,
+ 				unsigned int rows, const AeRoi &roi, float k);
+ 
++/*
++ * SetTouchROISettings clips to the crop used by *these statistics*. Do
++ * not move a disjoint tap to the edge or round width before clipping.
++ * Widen first, since the incoming extents can span the whole uint32 range.
++ */
++inline std::array<float, 4> tapArea(int x, int y, unsigned int width, unsigned int height,
++				    const std::array<float, 4> &crop)
++{
++	if (!width || !height || !(crop[2] > 0 && crop[3] > 0))
++		return {};
++	auto edge = [](int64_t pos, float origin, float size) {
++		return std::clamp((pos - origin) / size, 0.0f, 1.0f);
++	};
++	float left = edge(x, crop[0], crop[2]);
++	float right = edge(int64_t(x) + width, crop[0], crop[2]);
++	float top = edge(y, crop[1], crop[3]);
++	float bottom = edge(int64_t(y) + height, crop[1], crop[3]);
++	if (left >= right || top >= bottom)
++		return {};
++
++	return { left, right, top, bottom };
++}
++
+ /* The inputs of ExposureLockDecision, the AF luma term of the Gcam under-exposure cap and the motion rule */
+ struct AeAuxInputs {
+ 	/* The autofocus is in its fine search (kGAfFineSearch) */
+@@ -254,6 +278,15 @@ struct AeAuxInputs {
+ 	int afState = 0;
+ 	/* The tapped area as fractions of the picture: left, right, top, bottom; empty: none */
+ 	std::array<float, 4> tap{};
++
++	/* Before touch AE, AF-only clients already weighted motion by their window. */
++	std::array<float, 4> focus{};
++
++	bool hasTap() const
++	{
++		return tap[0] >= 0 && tap[0] < tap[1] && tap[1] <= 1 &&
++		       tap[2] >= 0 && tap[2] < tap[3] && tap[3] <= 1;
++	}
+ };
+ 
+ struct AeResult {
+@@ -263,7 +296,7 @@ struct AeResult {
+ 	double luxIndex = 0; /* the stock index the tuning's light regions go by */
+ 	double luma = 0; /* mid luma, 10-bit */
+ 	double target = 0; /* mid target, 10-bit */
+-	/* CombineMeasuredLumas: metered frame luma, face ROI luma and weight (0: no face) */
++	/* CombineMeasuredLumas: metered frame luma, tap or face luma and weight (0: neither) */
+ 	double averageLuma = 0;
+ 	double roiLuma = 0;
+ 	double roiWeight = 0;
+@@ -354,11 +387,12 @@ private:
+ 	void factorize(unsigned int user, double *t, double *g);
+ 	void flicker(double *t, double *g) const;
+ 	void apex(double luma, double t, double g);
+-	GcamAeResult gcam(const AeStats &stats);
++	GcamAeResult gcam(const AeStats &stats, const std::vector<GcamMotion::Face> &faces);
+ 	GcamScene describe(const std::vector<double> &green, double frameTet, double clipped) const;
+ 	void underExposureWithCaps();
+ 	void gcamTarget(const GcamAeResult &gcam);
+ 	void exposureLockDecision(double before);
++	double roiSpeed() const;
+ 	double filterSpeed(double x, double y) const;
+ 
+ 	std::vector<uint8_t> table_;
+@@ -393,11 +427,9 @@ private:
+ 	/* SpatialAnalysis outputs */
+ 	double brightRatio_, darkRatio_, frameLuma_, weightedLuma_, sensorLuma_;
+ 	std::vector<float> lumaMap_; /* cell lumas, row major */
+-	/*
+-	 * SpatialRoiAnalysis: a face was metered, its luma, the widest face;
+-	 * CombineMeasuredLumas: the face weight
+-	 */
+-	bool face_ = false;
++	/* SpatialRoiAnalysis: the metered kind, its luma, widest ROI and blend weight */
++	enum class Roi { None, Touch, Face };
++	Roi roi_ = Roi::None;
+ 	double roiLuma_ = 0, roiSize_ = 0, roiWeight_ = 0;
+ 	/* HistogramAnalysis band IIRs (lowlow, lowhigh, highlow, highhigh) */
+ 	std::array<double, 4> bands_;
+diff --git a/sunfish/src/ipa/camss/google_ae_photo.h b/sunfish/src/ipa/camss/google_ae_photo.h
+--- a/sunfish/src/ipa/camss/google_ae_photo.h
++++ b/sunfish/src/ipa/camss/google_ae_photo.h
+@@ -71,7 +71,8 @@ public:
+ 
+ 	/* \a clipped is the share of the picture at white */
+ 	bool measure(const render::ExposureGrid &grid, float clipped, const float (&wb)[3],
+-		     const float (&ccm)[9], const std::vector<GcamMotion::Face> &faces, Result *result) const
++		     const float (&ccm)[9], const std::vector<GcamMotion::Face> &faces, Result *result,
++		     const std::array<float, 4> *tap = nullptr) const
+ 	{
+ 		if (!available_ || grid.mask.size() != kCells)
+ 			return false;
+@@ -91,7 +92,9 @@ public:
+ 		}
+ 
+ 		for (unsigned int purpose = 0; purpose < 2; purpose++) {
+-			const Weights weights = faces.empty() ? weights_[purpose] : meterWeights(purpose, faces);
++			const Weights weights = faces.empty() && !tap
++							? weights_[purpose]
++							: meterWeights(purpose, faces, tap);
+ 			Record scene = describe(grid, colour, weights.weight, clipped);
+ 			scene.tag = !faces.empty();
+ 			float best;
+@@ -110,6 +113,21 @@ public:
+ 		return true;
+ 	}
+ 
++	/*
++	 * The HAL stores the short centre map already normalised. Restore
++	 * the peak (libgcam_ae 0x22f1a8, *0x2a6420) before the 250 limit.
++	 */
++	static std::vector<float> shortWeights(std::vector<float> centre,
++					       const std::vector<GcamMotion::Face> &faces,
++					       const std::array<float, 4> &tap)
++	{
++		if (centre.size() != kCells)
++			return {};
++		for (float &v : centre)
++			v *= 0.8f;
++		return regionWeights(0, std::move(centre), faces, &tap).weight;
++	}
++
+ 	bool available() const { return available_; }
+ 
+ private:
+@@ -152,20 +170,29 @@ private:
+ 	 * in the middle. A face counts many times as much, a small one more: in
+ 	 * full to half the radius of its square, not at all beyond 3/4.
+ 	 */
+-	Weights meterWeights(unsigned int purpose, const std::vector<GcamMotion::Face> &faces) const
++	Weights meterWeights(unsigned int purpose, const std::vector<GcamMotion::Face> &faces,
++			     const std::array<float, 4> *tap = nullptr) const
+ 	{
+-		static constexpr float heavy[2] = { 47, 100 };
+ 		const float (&p)[4] = head_.centre[purpose];
+-		Weights out{ std::vector<float>(kCells), std::vector<float>(faces.empty() ? 0 : kCells) };
+-		std::vector<float> times(kCells, 1.0f);
++		std::vector<float> centre(kCells);
+ 		const float cx = kWidth * 0.5f - 0.5f, cy = kHeight * 0.5f - 0.5f;
+ 		const float sx = 2.0f / kWidth, sy = 2.0f / kHeight;
+ 		const float corner = std::hypot(cx * sx, cy * sy);
+ 		for (unsigned int y = 0; y < kHeight; y++)
+ 			for (unsigned int x = 0; x < kWidth; x++) {
+ 				const float r = std::hypot((x - cx) * sx, (y - cy) * sy) / corner;
+-				out.weight[y * kWidth + x] = p[2] + std::clamp((r - p[0]) / (p[1] - p[0]), 0.0f, 1.0f) * (p[3] - p[2]);
++				centre[y * kWidth + x] = p[2] + std::clamp((r - p[0]) / (p[1] - p[0]), 0.0f, 1.0f) * (p[3] - p[2]);
+ 			}
++		return regionWeights(purpose, std::move(centre), faces, tap);
++	}
++
++	static Weights regionWeights(unsigned int purpose, std::vector<float> centre,
++				     const std::vector<GcamMotion::Face> &faces,
++				     const std::array<float, 4> *tap)
++	{
++		static constexpr float heavy[2] = { 47, 100 };
++		Weights out{ std::move(centre), std::vector<float>(faces.empty() ? 0 : kCells) };
++		std::vector<float> times(kCells, 1.0f);
+ 		for (const GcamMotion::Face &f : faces) {
+ 			if (!(f.size > 0))
+ 				continue;
+@@ -186,6 +213,21 @@ private:
+ 		}
+ 		for (unsigned int i = 0; i < kCells; i++)
+ 			out.weight[i] *= times[i];
++		/*
++		 * PopulateRoiInformation supplies a full frame of weight 1
++		 * plus a tap of weight 25. GenerateWeightMap multiplies by
++		 * their sum, leaving the face channel alone. Both rounded
++		 * endpoints count (libgcastartup 0x14faf78).
++		 */
++		if (tap) {
++			auto cell = [](float edge, unsigned int n) {
++				return std::clamp(std::lround(edge * n), 0L, long(n - 1));
++			};
++			const auto &[left, right, top, bottom] = *tap;
++			for (long y = cell(top, kHeight); y <= cell(bottom, kHeight); y++)
++				for (long x = cell(left, kWidth); x <= cell(right, kWidth); x++)
++					out.weight[y * kWidth + x] *= 1 + 25;
++		}
+ 		const float peak = std::min(250.0f, *std::max_element(out.weight.begin(), out.weight.end()));
+ 		for (float &v : out.weight)
+ 			v = std::min(1.0f, v / peak);
+diff --git a/sunfish/src/libcamera/control_ids_debug.yaml b/sunfish/src/libcamera/control_ids_debug.yaml
+--- a/sunfish/src/libcamera/control_ids_debug.yaml
++++ b/sunfish/src/libcamera/control_ids_debug.yaml
+@@ -175,3 +175,10 @@ controls:
+         Where the nodes of LensShadingMap are, in pixels of the sensor frame:
+         x and y of the first one, which lies outside, and the distance to the
+         next column and row.
++  - TapMetering:
++      type: Rectangle
++      direction: in
++      description: |
++        Sunfish photo exposure area in active-array pixels. Independent of
++        autofocus. A zero extent cancels it. Otherwise it lasts until another
++        selection or the end of the session. Clipped to the metered crop.
+diff --git a/sunfish/test/gstreamer/raw_ring_test.cpp b/sunfish/test/gstreamer/raw_ring_test.cpp
+--- a/sunfish/test/gstreamer/raw_ring_test.cpp
++++ b/sunfish/test/gstreamer/raw_ring_test.cpp
+@@ -103,7 +103,7 @@ int main()
+ 		return true;
+ 	};
+ 	/* A frame with one control and its own measurement of the exposure, or none */
+-	auto measured = [&](bool own) {
++	auto measured = [&](bool own, uint64_t selection = 0, bool searching = false) {
+ 		FrameBuffer *buffer = ring.acquire();
+ 		buffer->_d()->metadata().status = FrameMetadata::FrameSuccess;
+ 		ControlList controls(controls::controls);
+@@ -113,7 +113,9 @@ int main()
+ 		} else {
+ 			controls.set(controls::ExposureTime, 7);
+ 		}
+-		ring.put(buffer, &controls);
++		if (searching)
++			controls.set(controls::AeState, controls::AeStateSearching);
++		ring.put(buffer, &controls, selection);
+ 	};
+ 	auto pair = [](int fds[2]) { return !socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds); };
+ 
+@@ -235,6 +237,40 @@ int main()
+ 	close(third[0]);
+ 	close(third[1]);
+ 
++	/* A tap followed immediately by a press must not take old frames.
++	 * In-flight completions can follow a tap, another tap or a clear.
++	 */
++	ring.reset(pointers, format);
++	CHECK(pair(third));
++	measured(true);
++	CHECK(ring.take(third[0], 4, 1) == 0);
++	measured(false);
++	CHECK(ring.take(third[0], 4, 1) == 0);
++	measured(false, 1);
++	CHECK(ring.take(third[0], 4, 1) == 0);
++	measured(true, 1, true);
++	CHECK(ring.take(third[0], 4, 1) == 0);
++	measured(true, 1);
++	measured(false, 1);
++	CHECK(ring.take(third[0], 4, 1) == 2);
++	measured(true, 1);
++	measured(true, 2);
++	CHECK(ring.take(third[0], 4, 3) == 0);
++	measured(false, 3);
++	CHECK(ring.take(third[0], 4, 3) == 0);
++	measured(true, 3);
++	CHECK(ring.take(third[0], 4, 3) == 1);
++	for (unsigned int count : { 2, 3, 2 }) {
++		Received got{};
++		receive(third[1], &got);
++		CHECK(got.controls == count);
++	}
++	close(third[0]);
++	close(third[1]);
++	for (unsigned int i = 0; i < pointers.size(); ++i)
++		CHECK(ring.acquire());
++	CHECK(!ring.acquire());
++
+ 	/* A stop forgets the buffers and hangs up. */
+ 	ring.clear();
+ 	CHECK(!ring.acquire());
+diff --git a/sunfish/test/ipa/camss-face-ae.cpp b/sunfish/test/ipa/camss-face-ae.cpp
+--- a/sunfish/test/ipa/camss-face-ae.cpp
++++ b/sunfish/test/ipa/camss-face-ae.cpp
+@@ -266,6 +266,30 @@ void syntheticTables()
+ 	const std::vector<std::array<float, 4>> face{ { kFace[0] * w / kCols, kFace[1] * h / kRows,
+ 							 kFace[2] * w / kCols, kFace[3] * h / kRows } };
+ 	auto withFace = [&](GoogleAe &ae) { ae.setFaces(faceRois(face, { 0, 0, w, h })); };
++	/* Tap on the bright window, move it to the dark face, then release. */
++	unsigned int frame = 0;
++	const auto tap = run(path, 10, [&](GoogleAe &ae) {
++		withFace(ae);
++		AeAuxInputs aux;
++		if (++frame <= 6)
++			aux.tap = { 1.f / kCols, 5.f / kCols, 1.f / kRows, 4.f / kRows };
++		else if (frame <= 8)
++			aux.tap = { 10.f / kCols, 13.f / kCols, 4.f / kRows, 9.f / kRows };
++		else if (frame == 9)
++			aux.tap = { 0, 0.001f, 0, 0.001f }; /* no cell, still hides the face */
++		ae.setAuxInputs(aux);
++	});
++	CHECK(tap.size() == 10);
++	for (unsigned int i = 0; i < 5; i++)
++		CHECK(tap[i].roiWeight == 0);
++	for (unsigned int i = 5; i < 8; i++) {
++		const AeResult &r = tap[i];
++		CHECK(near(r.roiWeight, 0.52) && near(r.target, kFrameHi * 180));
++		CHECK(near(r.luma, r.averageLuma + r.roiWeight * (r.roiLuma - r.averageLuma)));
++		CHECK(i == 5 ? r.luma > r.averageLuma : r.luma < r.averageLuma);
++	}
++	CHECK(!tap[8].roiWeight && tap[9].roiWeight > 0 && near(tap[9].target, kFaceHi * kFaceTarget));
++
+ 	const auto none = run(path, kTraceFrames, [](GoogleAe &) {});
+ 	const auto f = run(path, kTraceFrames, withFace);
+ 	/* The face speed scale off (T+0x5e0 = 0) */
+diff --git a/sunfish/test/ipa/camss-google-ae-render.cpp b/sunfish/test/ipa/camss-google-ae-render.cpp
+--- a/sunfish/test/ipa/camss-google-ae-render.cpp
++++ b/sunfish/test/ipa/camss-google-ae-render.cpp
+@@ -62,11 +62,12 @@ static int photoMeter(const AeStats &stats)
+ 		return 10;
+ 	const PhotoMeter meter = load(photo.size());
+ 	PhotoMeter::Result once, twice;
+-	auto measure = [&](double frame, PhotoMeter::Result *out, const std::vector<GcamMotion::Face> &faces = {}) {
++	auto measure = [&](double frame, PhotoMeter::Result *out, const std::vector<GcamMotion::Face> &faces = {},
++			   const std::array<float, 4> *tap = nullptr) {
+ 		render::ExposureGrid grid;
+ 		return render::splitExposure(grid, stats.regions, 48 * stats.cols * stats.rows, stats.cols,
+ 					     stats.rows, stats.black, stats.white, frame, stats.colour.wb) &&
+-		       meter.measure(grid, 0, stats.colour.wb, stats.colour.ccm, faces, out);
++		       meter.measure(grid, 0, stats.colour.wb, stats.colour.ccm, faces, out, tap);
+ 	};
+ 	if (!measure(10, &once) || !measure(20, &twice))
+ 		return 11;
+@@ -87,6 +88,11 @@ static int photoMeter(const AeStats &stats)
+ 	if (!(left.tet[1] > 1.5 * once.tet[1]) || !(right.tet[0] < once.tet[0]) || !(both.tet[1] < left.tet[1]) ||
+ 	    !(both.tet[1] > right.tet[1]))
+ 		return 14;
++	/* A tap changes both maps but does not ask for a brighter face. */
++	const std::array<float, 4> dark{ 0, .25f, .25f, .75f }, bright{ .75f, 1, .25f, .75f };
++	if (!measure(10, &left, {}, &dark) || !measure(10, &right, {}, &bright) ||
++	    !(left.tet[0] > right.tet[0] && left.tet[1] > right.tet[1]))
++		return 16;
+ 	return 0;
+ }
+ 
+@@ -157,6 +163,16 @@ int main(int argc, char **argv)
+ 		g = ae.process(stats).gcam;
+ 		if (g.renderedWeight || !(g.pureFraction >= 0 && g.pureFraction <= 1))
+ 			return 7;
++		/* Even with a face, a tap supplies the short map for FinalizeAe. */
++		AeAuxInputs aux;
++		aux.tap = { .75f, 1, .25f, .75f };
++		ae.setAuxInputs(aux);
++		g = ae.process(stats).gcam;
++		if (!g.renderedWeight || !(g.weightedFraction >= 0 && g.weightedFraction <= 1))
++			return 8;
++		ae.setAuxInputs({});
++		if (ae.process(stats).gcam.renderedWeight)
++			return 9;
+ 	}
+ 	return 0;
+ }
+diff --git a/sunfish/test/ipa/camss-google-ae-synthetic.h b/sunfish/test/ipa/camss-google-ae-synthetic.h
+--- a/sunfish/test/ipa/camss-google-ae-synthetic.h
++++ b/sunfish/test/ipa/camss-google-ae-synthetic.h
+@@ -75,6 +75,7 @@ inline std::vector<uint8_t> gabc(bool faceSpeed = true, float gain = 0.5f, float
+ 
+ 	rows(kView + 0x10, 12, kFrameTarget);
+ 	rows(kView + 0x88, 12, kFaceTarget);
++	rows(kView + 0x100, 12, 180, 0.2f); /* touch: the Gcam loop overrides the weight */
+ 	rows(kView + 0x178, 8, 1.05f); /* lower bound: above the upper one, so the target is the upper */
+ 	rows(kView + 0x1c8, 8, kFrameHi);
+ 	rows(kView + 0x218, 8, kFaceHi);

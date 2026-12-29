@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+module ipa.camss;
+
+import "include/libcamera/ipa/core.mojom";
+
+struct IPAConfigInfo {
+	libcamera.IPACameraSensorInfo sensorInfo;
+	libcamera.ControlInfoMap sensorControls;
+	/* The focus lens controls, empty without a lens */
+	libcamera.ControlInfoMap lensControls;
+	/*
+	 * The IPE applies the colour correction and gamma after the VFE: the
+	 * parameters then carry an identity matrix and a linear gamma, and
+	 * the metadata the matrix for the IPE.
+	 */
+	bool ipeColour;
+	/*
+	 * The VFE gamma in front of the IPE instead of the linear one, 65
+	 * knots, when the IPE undoes it. Empty: linear.
+	 */
+	array<uint16> ipeGamma;
+	/* The pipeline and worker must agree on the focus measurement source. */
+	bool useBaf;
+	/* The driver takes another filter for these statistics while streaming. */
+	bool liveBaf;
+	/* The driver moves the area of the histogram while streaming. */
+	bool liveHistogram;
+	/* And another window */
+	bool liveBafWindow;
+	bool requirePdafCalibration;
+};
+
+interface IPACamssInterface {
+	init(libcamera.IPASettings settings, IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+	configure(IPAConfigInfo configInfo)
+		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+
+	/*
+	 * Apply the start controls, return the sensor controls to write before
+	 * streaming and fill the startup parameters buffer, with gamma and
+	 * the black processing. A paramsBufferId of 0 starts a raw capture,
+	 * without parameters: the metadata then holds the white balance and
+	 * the sensor black levels only.
+	 */
+	start(libcamera.ControlList controls, uint32 paramsBufferId, bool pdActive)
+		=> (libcamera.ControlList sensorControls, uint32 paramsBytesused,
+		    libcamera.ControlList paramsMetadata);
+	stop();
+
+	mapBuffers(array<libcamera.IPABuffer> buffers, bool readOnly);
+	unmapBuffers(array<uint32> ids);
+
+	[async] queueRequest(libcamera.ControlList controls);
+
+	/*
+	 * Write the white balance, colour correction and BPC, with the noise
+	 * filter and lens shading when they changed, for a live update.
+	 * paramsFilled() reports a zero bytesused when nothing changed since
+	 * the last buffer, which then must not be queued. The metadata
+	 * describes the frames the parameters apply to.
+	 *
+	 * The digital gain and the sensor's gain code and exposure lines are those
+	 * of the frame the parameters are for.
+	 */
+	[async] fillParams(uint32 bufferId, double digitalGain, int32 gainCode, int32 exposure);
+
+	/*
+	 * The statistics contain the digital gain of the frame's parameters.
+	 * The phone turns at \a gyro rad/s, and \a gravityZ is the gravity along
+	 * the optical axis in m/s2, below 0 if the camera looks up. NaN if not
+	 * known.
+	 */
+	[async] processStats(uint32 frame, uint32 bufferId, uint32 bytesused,
+			     libcamera.ControlList sensorControls, uint64 timestamp,
+			     double digitalGain, float gyro, float gravityZ);
+
+	/*
+	 * The focus measure of a frame, with the lens code last written at or
+	 * before its start and the frames since that write.
+	 */
+	[async] processFocus(uint32 frame, double measure, int32 lensCode,
+			     double lensAge);
+
+	/*
+	 * A phase-detect frame (imx363 VC1, RAW10, the sensor width by a
+	 * quarter of its height) in a buffer mapped by mapBuffers(), with
+	 * the number of its image frame, the bytes used, the row stride, the
+	 * lens code of that frame (-1: none) and the frames since that code
+	 * was written.
+	 */
+	[async] processPd(uint32 frame, uint32 bufferId, uint32 bytesused, uint32 stride,
+			  int32 lensCode, double lensAge);
+	/* Opt-in qcom-fd result for the following statistics frame. */
+	[async] setDetectedFaces(array<libcamera.Rectangle> faces);
+};
+
+interface IPACamssEventInterface {
+	/* Digital-only updates do not need a sensor write. */
+	setSensorControls(libcamera.ControlList sensorControls, double digitalGain, bool sensorChanged);
+	statsProcessed(uint32 bufferId);
+	paramsFilled(uint32 bufferId, uint32 bytesused,
+		     libcamera.ControlList metadata);
+	/*
+	 * The autofocus state, the lens code to write, or -1 for none, the same in
+	 * dioptres, or NaN if not known, and the window to measure contrast in, in
+	 * pixels of the frame, empty for the one of the controls. With \a measured
+	 * the statistics of the driver do that.
+	 */
+	focusUpdated(int32 afState, int32 lensCode, float lensPosition,
+		     libcamera.Rectangle window, bool measured);
+	/* processPd() is done with the buffer */
+	pdProcessed(uint32 bufferId);
+	/*
+	 * Metadata of statistics frame \a frame, for the requests of that
+	 * frame and later ones: the face rectangles the AE metered on it
+	 * (only with LIBCAMERA_CAMSS_FACE_AE).
+	 */
+	metadataReady(uint32 frame, libcamera.ControlList metadata);
+};
